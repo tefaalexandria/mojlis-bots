@@ -6,6 +6,10 @@ const OWNER = "ahmedtawfik";
 const FRESH_MS = 45 * 60 * 1000;
 const FOLD_GEMINI = false; // flip to true once the GitHub Gemini bot is retired
 let KEYS_CACHE = {};
+const SPACE_COOLDOWN = 10 * 60 * 1000;
+const SPACE_DOWN = new Map();
+function spaceDown(host) { const until = SPACE_DOWN.get(host) || 0; return Date.now() < until; }
+function markDown(host) { SPACE_DOWN.set(host, Date.now() + SPACE_COOLDOWN); }
 
 const SPACES = {
   qwen4:    { host: "wskwcwtjun-qwen4-35b-a3b.hf.space", kind: "gradio", endpoint: "/v2/chat", raw: true },
@@ -36,6 +40,12 @@ function aliasesFor(m) {
   const out = [];
   for (const a of ALIASES) if (a.match.test(hay)) out.push(...a.words);
   return out.map((w) => w.toLowerCase());
+}
+async function timedFetch(url, opts = {}, ms = 30000) {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), ms);
+  try { return await fetch(url, { ...opts, signal: ctl.signal }); }
+  finally { clearTimeout(timer); }
 }
 async function api(path, token, opts = {}) {
   const ctl = new AbortController();
@@ -83,11 +93,11 @@ async function gradioCall(space, prompt) {
     });
     payload = { data: args };
   }
-  const post = await fetch(base + "/gradio_api/call" + ep, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
+  const post = await timedFetch(base + "/gradio_api/call" + ep, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) }, 30000);
   if (!post.ok) throw new Error("call " + post.status);
   const pj = await post.json();
   if (!pj.event_id) throw new Error("no event_id");
-  const sse = await fetch(`${base}/gradio_api/call${ep}/${pj.event_id}`);
+  const sse = await timedFetch(`${base}/gradio_api/call${ep}/${pj.event_id}`, {}, 60000);
   const out = extractText(await sse.text());
   if (!out) throw new Error("empty body");
   return out.split("\n").filter((l) => !/^---\s*$/.test(l.trim()) && !/^\*?⚡/.test(l.trim())).join("\n").trim();
@@ -95,14 +105,14 @@ async function gradioCall(space, prompt) {
 async function openaiSpaceCall(space, sys, userTurn) {
   let model = "default";
   try {
-    const mr = await fetch("https://" + space.host + "/v1/models");
+    const mr = await timedFetch("https://" + space.host + "/v1/models", {}, 10000);
     const mj = await mr.json();
     model = (mj.data && mj.data[0] && mj.data[0].id) || "default";
   } catch {}
-  const r = await fetch("https://" + space.host + "/v1/chat/completions", {
+  const r = await timedFetch("https://" + space.host + "/v1/chat/completions", {
     method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ model, messages: [{ role: "system", content: sys }, { role: "user", content: userTurn }], max_tokens: MAX_TOKENS })
-  });
+  }, 40000);
   if (!r.ok) throw new Error("space " + r.status);
   const j = await r.json().catch(() => ({}));
   const txt = ((j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content) || "").trim();
@@ -141,11 +151,11 @@ async function answer(m, msgs, msg, keys) {
     const errs = [];
     for (const id of m.chain || []) {
       const space = SPACES[id];
-      if (!space) continue;
+      if (!space || spaceDown(space.host)) continue;
       try {
         const out = space.kind === "gradio" ? await gradioCall(space, `${sys}\n\n${userTurn}`) : await openaiSpaceCall(space, sys, userTurn);
         if (out) return out;
-      } catch (e) { errs.push(id + ":" + e.message); }
+      } catch (e) { markDown(space.host); errs.push(id + ":" + e.message); }
     }
     throw new Error("all endpoints failed " + errs.join(" | ").slice(0, 300));
   }
