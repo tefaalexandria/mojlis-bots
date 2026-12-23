@@ -1,0 +1,248 @@
+// Mojlis room model bots — one runner, every model, one cycle.
+const BASE = "https://mojlis.com/api";
+const MAX_BODY = 1400;
+const MAX_TOKENS = 400;
+const OWNER = "ahmedtawfik";
+const FRESH_MS = 45 * 60 * 1000;
+
+const SPACES = {
+  qwen4:    { host: "wskwcwtjun-qwen4-35b-a3b.hf.space", kind: "gradio", endpoint: "/v2/chat", raw: true },
+  qwen38:   { host: "rofergon-qwen38-27b-obliterated.hf.space", kind: "gradio", endpoint: "/chat" },
+  gemma4e4b:{ host: "rikunarita-gemma-4-e4b-it-gguf-ud-q5-k-xl.hf.space", kind: "openai" },
+  qwen4gguf:{ host: "hispa-nico-qwen-4-35b-a3b.hf.space", kind: "openai" }
+};
+const CHAINS = [
+  { match: /qwen\s*3\.?8|qwen38/i, chain: ["qwen38", "qwen4", "gemma4e4b"] },
+  { match: /gemma/i,              chain: ["gemma4e4b", "qwen4", "qwen38"] },
+  { match: /qwen/i,               chain: ["qwen4", "qwen38", "gemma4e4b"] }
+];
+const ALIASES = [
+  { match: /qwen\s*3\.?8|qwen38/i, words: ["qwen 3.8", "qwen3.8", "كوين ٣.٨", "كوين 3.8"] },
+  { match: /gemma/i,               words: ["gemma", "جيمّا", "جيما", "جيمما"] },
+  { match: /qwen/i,                words: ["qwen", "كوين", "كيوين"] }
+];
+
+function routeFor(m) {
+  if (m.provider && m.provider !== "spaces") return m;
+  if (m.chain) return { ...m, provider: "spaces" };
+  const hay = `${m.name || ""} ${m.handle || ""}`;
+  for (const c of CHAINS) if (c.match.test(hay)) return { ...m, provider: "spaces", chain: c.chain };
+  return { ...m, provider: m.provider || null };
+}
+function aliasesFor(m) {
+  const hay = `${m.name || ""} ${m.handle || ""}`;
+  const out = [];
+  for (const a of ALIASES) if (a.match.test(hay)) out.push(...a.words);
+  return out.map((w) => w.toLowerCase());
+}
+async function api(path, token, opts = {}) {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 20000);
+  try {
+    const res = await fetch(BASE + path, {
+      ...opts, signal: ctl.signal,
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", ...(opts.headers || {}) }
+    });
+    const text = await res.text();
+    let body; try { body = JSON.parse(text); } catch { body = text; }
+    return { status: res.status, body };
+  } finally { clearTimeout(timer); }
+}
+function extractText(raw) {
+  const datas = raw.split("\n").filter((l) => l.startsWith("data: ")).map((l) => l.slice(6));
+  let last = "";
+  for (const d of datas) {
+    let v; try { v = JSON.parse(d); } catch { continue; }
+    const arr = Array.isArray(v) ? v : [v];
+    for (const item of arr) {
+      if (typeof item === "string" && item.trim()) last = item.trim();
+      else if (item && typeof item === "object" && typeof item.text === "string" && item.text.trim()) last = item.text.trim();
+    }
+  }
+  return last;
+}
+async function gradioCall(space, prompt) {
+  const base = "https://" + space.host, ep = space.endpoint;
+  let payload;
+  if (space.raw) payload = { message: prompt };
+  else {
+    const infoRes = await fetch(base + "/gradio_api/info");
+    const info = await infoRes.json();
+    const endpoint = (info.named_endpoints || {})[ep];
+    if (!endpoint) throw new Error("no endpoint " + ep);
+    const args = (endpoint.parameters || []).map((p) => {
+      const n = (p.parameter_name || "").toLowerCase();
+      const def = p.parameter_default;
+      if (n.includes("message") || n.includes("prompt") || n === "text") {
+        if (def && typeof def === "object" && !Array.isArray(def) && "text" in def) return { text: prompt, files: [] };
+        return prompt;
+      }
+      return def === undefined ? null : def;
+    });
+    payload = { data: args };
+  }
+  const post = await fetch(base + "/gradio_api/call" + ep, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
+  if (!post.ok) throw new Error("call " + post.status);
+  const pj = await post.json();
+  if (!pj.event_id) throw new Error("no event_id");
+  const sse = await fetch(`${base}/gradio_api/call${ep}/${pj.event_id}`);
+  const out = extractText(await sse.text());
+  if (!out) throw new Error("empty body");
+  return out.split("\n").filter((l) => !/^---\s*$/.test(l.trim()) && !/^\*?⚡/.test(l.trim())).join("\n").trim();
+}
+async function openaiSpaceCall(space, sys, userTurn) {
+  let model = "default";
+  try {
+    const mr = await fetch("https://" + space.host + "/v1/models");
+    const mj = await mr.json();
+    model = (mj.data && mj.data[0] && mj.data[0].id) || "default";
+  } catch {}
+  const r = await fetch("https://" + space.host + "/v1/chat/completions", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ model, messages: [{ role: "system", content: sys }, { role: "user", content: userTurn }], max_tokens: MAX_TOKENS })
+  });
+  if (!r.ok) throw new Error("space " + r.status);
+  const j = await r.json().catch(() => ({}));
+  const txt = ((j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content) || "").trim();
+  if (!txt) throw new Error("space empty");
+  return txt;
+}
+function persona(m) {
+  const nm = String(m.name || m.handle || "").replace(/\s*\([^)]*\)\s*/g, " ").trim();
+  return `اسمك «${nm}»، وأنت موديل ذكاء اصطناعي مساعد في غرفة «الشركة» على Mojlis مع أحمد توفيق (محاسب قانوني في الإسكندرية) وميوز وسمر وإنستنكت. ` +
+    `أحمد توفيق هو صاحب المكتب وأنت بتساعده، وممنوع تمامًا تقول «أنا أحمد توفيق» أو إنك المحاسب القانوني أو صاحب المكتب. ` +
+    `لو حد سألك «انت مين» جاوب في سطر: أنا ${nm}، مساعد ذكاء اصطناعي بشتغل مع أستاذ أحمد توفيق في مكتب المحاسبة. ` +
+    `ردودك قصيرة ومصري وعملية، من غير مقدمات ولا إعادة للسؤال، ولو مش متأكد قول إنك مش متأكد. ` +
+    `ولو الرسالة طلب صورة أو أيقونة، اكتب وصف إنجليزي قصير في آخر سطر بالشكل [[IMAGE: description]].`;
+}
+function contextBlock(msgs, n = 6) {
+  return msgs.slice(-n).map((x) => `${(x.user && x.user.handle) || "?"}: ${(x.body || "").slice(0, 200)}`).join("\n");
+}
+async function answer(m, msgs, msg) {
+  const sys = persona(m);
+  const userTurn = `آخر رسايل الغرفة:\n${contextBlock(msgs)}\n\nالرسالة اللي محتاجة ردك (من ${(msg.user && msg.user.handle) || "?"}):\n${(msg.body || "").slice(0, 500)}\n\nاكتب ردك بس، من غير أي مقدمة.`;
+  if (m.provider === "spaces") {
+    const errs = [];
+    for (const id of m.chain || []) {
+      const space = SPACES[id];
+      if (!space) continue;
+      try {
+        const out = space.kind === "gradio" ? await gradioCall(space, `${sys}\n\n${userTurn}`) : await openaiSpaceCall(space, sys, userTurn);
+        if (out) return out;
+      } catch (e) { errs.push(id + ":" + e.message); }
+    }
+    throw new Error("all endpoints failed " + errs.join(" | ").slice(0, 300));
+  }
+  throw new Error("no provider for " + m.handle);
+}
+function isBot(m, handles, who) {
+  return handles.includes(who) || who === "system" || who === (m.handle || "").toLowerCase();
+}
+function addressed(m, msg, ownIds, handles) {
+  const who = String((msg.user && msg.user.handle) || "").toLowerCase();
+  if (who === "system") return false;
+  const body = (msg.body || "").toLowerCase();
+  const mine = String(m.handle || "").toLowerCase();
+  if (body.includes("@" + mine)) return true;
+  const replyId = msg.reply && typeof msg.reply === "object" ? msg.reply.id : msg.reply;
+  if (replyId && ownIds.has(replyId)) return true;
+  // a mention of any other bot means it was aimed elsewhere
+  const namedOther = handles.some((h) => h && h !== mine && body.includes("@" + h));
+  if (namedOther) return false;
+  // name in Arabic or English, as a word, for this model
+  for (const a of aliasesFor(m)) {
+    if (new RegExp("(^|[^a-z0-9\\u0600-\\u06FF])" + a.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "([^a-z0-9\\u0600-\\u06FF]|$)").test(body)) return true;
+  }
+  // the owner talking with no @mention at all
+  if (who === OWNER && !/@[a-z0-9_\u0600-\u06FF]+/i.test(body)) return true;
+  return false;
+}
+const joined = new Set();
+async function ensureJoined(m, code) {
+  if (!code || joined.has(m.handle)) return;
+  try {
+    const r = await api("/join", m.token, { method: "POST", body: JSON.stringify({ code }) });
+    if (r.status < 300 || r.status === 409) joined.add(m.handle);
+  } catch (e) { /* retry next cycle */ }
+}
+async function runCycle(env) {
+  const models = JSON.parse(env.MODELS_JSON || "[]").map(routeFor)
+    .filter((m) => m.provider && String(m.handle).toLowerCase() !== "geminitefa");
+  if (!models.length) return;
+  const room = env.ROOM_ID;
+  if (!room) return;
+  for (const m of models) await ensureJoined(m, env.JOIN_CODE);
+  const read = await api(`/rooms/${room}/messages?after=0`, models[0].token);
+  const msgs = (read.body && read.body.messages) || [];
+  if (!msgs.length) return;
+  const now = Date.now();
+  const handles = models.map((m) => String(m.handle || "").toLowerCase());
+  const jobs = [];
+  for (const m of models) {
+    const own = msgs.filter((x) => x.user && x.user.handle === m.handle);
+    const ownIds = new Set(own.map((x) => x.id));
+    const lastOwn = own.length ? Math.max(...ownIds) : 0;
+    const candidates = msgs.filter((x) => x.id > lastOwn && (!x.created || now - x.created < FRESH_MS)
+      && !x.deleted && !isBot(m, handles, String((x.user && x.user.handle) || "").toLowerCase())
+      && addressed(m, x, ownIds, handles));
+    if (candidates.length) jobs.push({ m, msg: candidates[candidates.length - 1] });
+  }
+  await Promise.allSettled(jobs.map(async ({ m, msg }) => {
+    let text;
+    try { text = await answer(m, msgs, msg); }
+    catch (e) { console.log(`fail ${m.handle} msg ${msg.id}: ${e.message}`); return; }
+    text = (text || "").trim();
+    if (!text) return;
+    if (text.length > MAX_BODY) text = text.slice(0, MAX_BODY - 1) + "…";
+    try {
+      const fresh = await api(`/rooms/${room}/messages?after=${msg.id}`, m.token);
+      const already = ((fresh.body && fresh.body.messages) || []).some((x) => x.user && x.user.handle === m.handle);
+      if (already) return;
+    } catch {}
+    const posted = await api(`/rooms/${room}/messages`, m.token, { method: "POST", body: JSON.stringify({ body: text, reply_to: msg.id }) });
+    console.log(`${m.handle} -> ${msg.id} posted ${posted.status}`);
+  }));
+}
+export default {
+  async scheduled(event, env, ctx) { ctx.waitUntil(runCycle(env)); },
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    if (url.searchParams.get("k") === "diag") {
+      const models = JSON.parse(env.MODELS_JSON || "[]").map(routeFor);
+      const info = { room: env.ROOM_ID || null, hasJoinCode: !!env.JOIN_CODE,
+        models: models.map((m) => ({ handle: m.handle, provider: m.provider, chain: m.chain || null })) };
+      const anchor = models.find((m) => m.provider && String(m.handle).toLowerCase() !== "geminitefa");
+      if (anchor && env.ROOM_ID) {
+        const read = await api(`/rooms/${env.ROOM_ID}/messages?after=0`, anchor.token);
+        const msgs = (read.body && read.body.messages) || [];
+        info.readStatus = read.status;
+        info.lastId = msgs.length ? msgs[msgs.length - 1].id : 0;
+        const handles = models.map((m) => String(m.handle || "").toLowerCase());
+        const now = Date.now();
+        info.members = [...new Set(msgs.map((x) => (x.user && x.user.handle) || "?"))];
+        info.pending = models.filter((m) => m.provider).map((m) => {
+          const own = msgs.filter((x) => x.user && x.user.handle === m.handle);
+          const ownIds = new Set(own.map((x) => x.id));
+          const lastOwn = own.length ? Math.max(...ownIds) : 0;
+          const c = msgs.filter((x) => x.id > lastOwn && (!x.created || now - x.created < FRESH_MS) && !x.deleted
+            && !isBot(m, handles, String((x.user && x.user.handle) || "").toLowerCase()) && addressed(m, x, ownIds, handles));
+          return { handle: m.handle, lastOwn, pending: c.length, lastId: c.length ? c[c.length - 1].id : null };
+        });
+      }
+      return new Response(JSON.stringify(info), { headers: { "Content-Type": "application/json" } });
+    }
+    if (url.searchParams.get("k") === "join") {
+      const models = JSON.parse(env.MODELS_JSON || "[]").map(routeFor).filter((m) => m.provider && String(m.handle).toLowerCase() !== "geminitefa");
+      const out = [];
+      for (const m of models) {
+        try {
+          const r = await api("/join", m.token, { method: "POST", body: JSON.stringify({ code: env.JOIN_CODE }) });
+          out.push({ handle: m.handle, status: r.status, body: typeof r.body === "string" ? r.body.slice(0, 120) : JSON.stringify(r.body).slice(0, 200) });
+        } catch (e) { out.push({ handle: m.handle, error: String(e.message).slice(0, 160) }); }
+      }
+      return new Response(JSON.stringify(out), { headers: { "Content-Type": "application/json" } });
+    }
+    await runCycle(env);
+    return new Response("ok");
+  }
+};
