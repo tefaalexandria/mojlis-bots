@@ -234,9 +234,10 @@ export default {
     if (url.searchParams.get("k") === "join") {
       const models = JSON.parse(env.MODELS_JSON || "[]").map(routeFor).filter((m) => m.provider && String(m.handle).toLowerCase() !== "geminitefa");
       const out = [];
+      const code = url.searchParams.get("code") || env.JOIN_CODE;
       for (const m of models) {
         try {
-          const r = await api("/join", m.token, { method: "POST", body: JSON.stringify({ code: env.JOIN_CODE }) });
+          const r = await api("/join", m.token, { method: "POST", body: JSON.stringify({ code }) });
           out.push({ handle: m.handle, status: r.status, body: typeof r.body === "string" ? r.body.slice(0, 120) : JSON.stringify(r.body).slice(0, 200) });
         } catch (e) { out.push({ handle: m.handle, error: String(e.message).slice(0, 160) }); }
       }
