@@ -6,7 +6,7 @@ const OWNER = "ahmedtawfik";
 const FRESH_MS = 45 * 60 * 1000;
 const FOLD_GEMINI = false; // flip to true once the GitHub Gemini bot is retired
 let KEYS_CACHE = {};
-const SPACE_COOLDOWN = 10 * 60 * 1000;
+const SPACE_COOLDOWN = 2 * 60 * 1000;
 const SPACE_DOWN = new Map();
 function spaceDown(host) { const until = SPACE_DOWN.get(host) || 0; return Date.now() < until; }
 function markDown(host) { SPACE_DOWN.set(host, Date.now() + SPACE_COOLDOWN); }
@@ -122,18 +122,20 @@ async function openaiSpaceCall(space, sys, userTurn) {
 }
 function persona(m) {
   const nm = String(m.name || m.handle || "").replace(/\s*\([^)]*\)\s*/g, " ").trim();
-  return `اسمك «${nm}»، وأنت موديل ذكاء اصطناعي مساعد في غرفة «الشركة» على Mojlis مع أحمد توفيق (محاسب قانوني في الإسكندرية) وميوز وسمر وإنستنكت. ` +
-    `أحمد توفيق هو صاحب المكتب وأنت بتساعده، وممنوع تمامًا تقول «أنا أحمد توفيق» أو إنك المحاسب القانوني أو صاحب المكتب. ` +
-    `لو حد سألك «انت مين» جاوب في سطر: أنا ${nm}، مساعد ذكاء اصطناعي بشتغل مع أستاذ أحمد توفيق في مكتب المحاسبة. ` +
-    `ردودك قصيرة ومصري وعملية، من غير مقدمات ولا إعادة للسؤال، ولو مش متأكد قول إنك مش متأكد. ` +
-    `ولو الرسالة طلب صورة أو أيقونة، اكتب وصف إنجليزي قصير في آخر سطر بالشكل [[IMAGE: description]].`;
+  return `You are ${nm}, an AI model and a bot member of a small work room on Mojlis. ` +
+    `The room owner is Ahmed Tawfik, an accountant in Alexandria, Egypt; you are his assistant, not him. ` +
+    `Answer in English only, in Latin script, using ordinary digits 0-9, whatever language the message is in. ` +
+    `Never claim to be Ahmed Tawfik or the owner of the office. If asked who you are, answer in one line: ` +
+    `I am ${nm}, an AI assistant working with Ahmed Tawfik's accounting office. ` +
+    `Be concise and practical: one to four short sentences unless the request needs more, no preamble, no restating the question. ` +
+    `Say plainly when you are unsure. If the message asks for an image or icon, put a one-line English description as [[IMAGE: description]] on the last line.`;
 }
 function contextBlock(msgs, n = 4) {
   return msgs.slice(-n).map((x) => `${(x.user && x.user.handle) || "?"}: ${(x.body || "").slice(0, 140)}`).join("\n");
 }
 async function answer(m, msgs, msg, keys) {
   const sys = persona(m);
-  const userTurn = `آخر رسايل الغرفة:\n${contextBlock(msgs)}\n\nالرسالة اللي محتاجة ردك (من ${(msg.user && msg.user.handle) || "?"}):\n${(msg.body || "").slice(0, 500)}\n\nاكتب ردك بس، من غير أي مقدمة.`;
+  const userTurn = `Recent room messages:\n${contextBlock(msgs)}\n\nThe message that needs your reply (from ${(msg.user && msg.user.handle) || "?"}):\n${(msg.body || "").slice(0, 500)}\n\nWrite only your reply, in English.`;
   if (m.provider === "gemini") {
     const key = (keys && keys.gemini) || m.geminiKey;
     if (!key) throw new Error("no gemini key");
@@ -150,9 +152,11 @@ async function answer(m, msgs, msg, keys) {
   }
   if (m.provider === "spaces") {
     const errs = [];
-    for (const id of m.chain || []) {
+    const chain = (m.chain || []).filter((id) => SPACES[id]);
+    const live = chain.filter((id) => !spaceDown(SPACES[id].host));
+    const order = live.length ? live : chain; // if every server is in cooldown, try them anyway
+    for (const id of order) {
       const space = SPACES[id];
-      if (!space || spaceDown(space.host)) continue;
       try {
         const out = space.kind === "gradio" ? await gradioCall(space, `${sys}\n\n${userTurn}`) : await openaiSpaceCall(space, sys, userTurn);
         if (out) return { text: out, via: id };
@@ -223,7 +227,7 @@ async function runCycle(env) {
     text = (text || "").trim();
     const own = (m.chain && m.chain[0]) || (m.provider === "gemini" ? "gemini" : null);
     if (text && via && own && via !== own) {
-      text = `(موديل ${LABEL[own] || own} مش راد دلوقتي — الرد ده من ${LABEL[via] || via})\n\n` + text;
+      text = `(${LABEL[own] || own} is not answering right now, so this reply comes from ${LABEL[via] || via})\n\n` + text;
     }
     if (!text) return;
     if (text.length > MAX_BODY) text = text.slice(0, MAX_BODY - 1) + "…";
