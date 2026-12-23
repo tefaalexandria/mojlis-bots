@@ -1,0 +1,10 @@
+name = "mojlis-models"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+workers_dev = true
+
+[vars]
+ROOM_ID = "r_78de70ad41687791"
+
+[observability]
+enabled = true
