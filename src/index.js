@@ -94,11 +94,11 @@ async function gradioCall(space, prompt) {
     });
     payload = { data: args };
   }
-  const post = await timedFetch(base + "/gradio_api/call" + ep, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) }, 30000);
+  const post = await timedFetch(base + "/gradio_api/call" + ep, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) }, 45000);
   if (!post.ok) throw new Error("call " + post.status);
   const pj = await post.json();
   if (!pj.event_id) throw new Error("no event_id");
-  const sse = await timedFetch(`${base}/gradio_api/call${ep}/${pj.event_id}`, {}, 60000);
+  const sse = await timedFetch(`${base}/gradio_api/call${ep}/${pj.event_id}`, {}, 90000);
   const out = extractText(await sse.text());
   if (!out) throw new Error("empty body");
   return out.split("\n").filter((l) => !/^---\s*$/.test(l.trim()) && !/^\*?⚡/.test(l.trim())).join("\n").trim();
@@ -113,7 +113,7 @@ async function openaiSpaceCall(space, sys, userTurn) {
   const r = await timedFetch("https://" + space.host + "/v1/chat/completions", {
     method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ model, messages: [{ role: "system", content: sys }, { role: "user", content: userTurn }], max_tokens: MAX_TOKENS })
-  }, 40000);
+  }, 60000);
   if (!r.ok) throw new Error("space " + r.status);
   const j = await r.json().catch(() => ({}));
   const txt = ((j.choices && j.choices[0] && j.choices[0].message && j.choices[0].message.content) || "").trim();
@@ -160,7 +160,7 @@ async function answer(m, msgs, msg, keys) {
       try {
         const out = space.kind === "gradio" ? await gradioCall(space, `${sys}\n\n${userTurn}`) : await openaiSpaceCall(space, sys, userTurn);
         if (out) return { text: out, via: id };
-      } catch (e) { markDown(space.host); errs.push(id + ":" + e.message); }
+      } catch (e) { if (/^(space |call |info |no endpoint|no event_id|empty body)/.test(String(e.message))) markDown(space.host); errs.push(id + ":" + e.message); }
     }
     throw new Error("all endpoints failed " + errs.join(" | ").slice(0, 300));
   }
