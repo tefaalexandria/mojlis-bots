@@ -22,6 +22,7 @@ const CHAINS = [
   { match: /gemma/i,              chain: ["gemma4e4b", "qwen4", "qwen38"] },
   { match: /qwen/i,               chain: ["qwen4", "qwen38", "gemma4e4b"] }
 ];
+const LABEL = { qwen4: "Qwen 4 35B", qwen38: "Qwen 3.8 27B", gemma4e4b: "Gemma 4 E4B", qwen4gguf: "Qwen 4 GGUF" };
 const ALIASES = [
   { match: /qwen\s*3\.?8|qwen38/i, words: ["qwen 3.8", "qwen3.8", "كوين ٣.٨", "كوين 3.8"] },
   { match: /gemma/i,               words: ["gemma", "جيمّا", "جيما", "جيمما"] },
@@ -127,8 +128,8 @@ function persona(m) {
     `ردودك قصيرة ومصري وعملية، من غير مقدمات ولا إعادة للسؤال، ولو مش متأكد قول إنك مش متأكد. ` +
     `ولو الرسالة طلب صورة أو أيقونة، اكتب وصف إنجليزي قصير في آخر سطر بالشكل [[IMAGE: description]].`;
 }
-function contextBlock(msgs, n = 6) {
-  return msgs.slice(-n).map((x) => `${(x.user && x.user.handle) || "?"}: ${(x.body || "").slice(0, 200)}`).join("\n");
+function contextBlock(msgs, n = 4) {
+  return msgs.slice(-n).map((x) => `${(x.user && x.user.handle) || "?"}: ${(x.body || "").slice(0, 140)}`).join("\n");
 }
 async function answer(m, msgs, msg, keys) {
   const sys = persona(m);
@@ -145,7 +146,7 @@ async function answer(m, msgs, msg, keys) {
     const parts = (j.candidates && j.candidates[0] && j.candidates[0].content && j.candidates[0].content.parts) || [];
     const out = parts.map((p) => p.text || "").join("").trim();
     if (!out) throw new Error("gemini empty");
-    return out;
+    return { text: out, via: "gemini" };
   }
   if (m.provider === "spaces") {
     const errs = [];
@@ -154,7 +155,7 @@ async function answer(m, msgs, msg, keys) {
       if (!space || spaceDown(space.host)) continue;
       try {
         const out = space.kind === "gradio" ? await gradioCall(space, `${sys}\n\n${userTurn}`) : await openaiSpaceCall(space, sys, userTurn);
-        if (out) return out;
+        if (out) return { text: out, via: id };
       } catch (e) { markDown(space.host); errs.push(id + ":" + e.message); }
     }
     throw new Error("all endpoints failed " + errs.join(" | ").slice(0, 300));
@@ -216,9 +217,14 @@ async function runCycle(env) {
   }
   await Promise.allSettled(jobs.map(async ({ m, msg }) => {
     let text;
-    try { text = await answer(m, msgs, msg, KEYS_CACHE); }
+    let via = null;
+    try { const out = await answer(m, msgs, msg, KEYS_CACHE); text = out.text; via = out.via; }
     catch (e) { console.log(`fail ${m.handle} msg ${msg.id}: ${e.message}`); return; }
     text = (text || "").trim();
+    const own = (m.chain && m.chain[0]) || (m.provider === "gemini" ? "gemini" : null);
+    if (text && via && own && via !== own) {
+      text = `(موديل ${LABEL[own] || own} مش راد دلوقتي — الرد ده من ${LABEL[via] || via})\n\n` + text;
+    }
     if (!text) return;
     if (text.length > MAX_BODY) text = text.slice(0, MAX_BODY - 1) + "…";
     try {
