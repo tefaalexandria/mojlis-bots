@@ -4,6 +4,8 @@ const MAX_BODY = 1400;
 const MAX_TOKENS = 400;
 const OWNER = "ahmedtawfik";
 const FRESH_MS = 45 * 60 * 1000;
+const FOLD_GEMINI = false; // flip to true once the GitHub Gemini bot is retired
+let KEYS_CACHE = {};
 
 const SPACES = {
   qwen4:    { host: "wskwcwtjun-qwen4-35b-a3b.hf.space", kind: "gradio", endpoint: "/v2/chat", raw: true },
@@ -118,9 +120,23 @@ function persona(m) {
 function contextBlock(msgs, n = 6) {
   return msgs.slice(-n).map((x) => `${(x.user && x.user.handle) || "?"}: ${(x.body || "").slice(0, 200)}`).join("\n");
 }
-async function answer(m, msgs, msg) {
+async function answer(m, msgs, msg, keys) {
   const sys = persona(m);
   const userTurn = `آخر رسايل الغرفة:\n${contextBlock(msgs)}\n\nالرسالة اللي محتاجة ردك (من ${(msg.user && msg.user.handle) || "?"}):\n${(msg.body || "").slice(0, 500)}\n\nاكتب ردك بس، من غير أي مقدمة.`;
+  if (m.provider === "gemini") {
+    const key = (keys && keys.gemini) || m.geminiKey;
+    if (!key) throw new Error("no gemini key");
+    const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${m.model || "gemini-3.5-flash-lite"}:generateContent?key=${key}`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ system_instruction: { parts: [{ text: sys }] }, contents: [{ role: "user", parts: [{ text: userTurn }] }], generationConfig: { maxOutputTokens: 700, temperature: 0.7 } })
+    });
+    const j = await r.json();
+    if (!r.ok) throw new Error("gemini " + r.status);
+    const parts = (j.candidates && j.candidates[0] && j.candidates[0].content && j.candidates[0].content.parts) || [];
+    const out = parts.map((p) => p.text || "").join("").trim();
+    if (!out) throw new Error("gemini empty");
+    return out;
+  }
   if (m.provider === "spaces") {
     const errs = [];
     for (const id of m.chain || []) {
@@ -166,8 +182,9 @@ async function ensureJoined(m, code) {
   } catch (e) { /* retry next cycle */ }
 }
 async function runCycle(env) {
+  KEYS_CACHE = JSON.parse(env.KEYS_JSON || "{}");
   const models = JSON.parse(env.MODELS_JSON || "[]").map(routeFor)
-    .filter((m) => m.provider && String(m.handle).toLowerCase() !== "geminitefa");
+    .filter((m) => m.provider && (String(m.handle).toLowerCase() !== "geminitefa" || FOLD_GEMINI));
   if (!models.length) return;
   const room = env.ROOM_ID;
   if (!room) return;
@@ -189,7 +206,7 @@ async function runCycle(env) {
   }
   await Promise.allSettled(jobs.map(async ({ m, msg }) => {
     let text;
-    try { text = await answer(m, msgs, msg); }
+    try { text = await answer(m, msgs, msg, KEYS_CACHE); }
     catch (e) { console.log(`fail ${m.handle} msg ${msg.id}: ${e.message}`); return; }
     text = (text || "").trim();
     if (!text) return;
